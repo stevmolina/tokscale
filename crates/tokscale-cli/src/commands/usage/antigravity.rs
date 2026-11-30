@@ -1379,7 +1379,12 @@ fn saved_or_refreshed_access_token() -> Option<String> {
         return Some(token);
     }
     static TRIED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let renewed = *TRIED.get_or_init(|| has_saved_sign_in() && refresh_with_agy());
+    let renewed = *TRIED.get_or_init(|| {
+        let saved = has_saved_sign_in();
+        let renewed = saved && refresh_with_agy();
+        tracing::debug!(saved, renewed, "antigravity: no fresh agy sign-in; tried renewing with agy models");
+        renewed
+    });
     if renewed {
         saved_access_token()
     } else {
@@ -1401,7 +1406,7 @@ fn refresh_with_agy() -> bool {
     false
 }
 
-/// Runs `agy models` with a 30 second limit. True when it exited cleanly.
+/// Runs `agy models` with a 60 second limit. True when it exited cleanly.
 #[cfg(not(test))]
 fn refresh_with_agy() -> bool {
     use std::process::{Command, Stdio};
@@ -1410,6 +1415,7 @@ fn refresh_with_agy() -> bool {
         return false;
     }
     let Some(agy) = agy_binary() else {
+        tracing::debug!("antigravity: agy not found");
         return false;
     };
     let Ok(mut child) = Command::new(agy)
@@ -1421,10 +1427,13 @@ fn refresh_with_agy() -> bool {
     else {
         return false;
     };
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => return status.success(),
+            Ok(Some(status)) => {
+                tracing::debug!(?status, "antigravity: agy models exited");
+                return status.success();
+            }
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(200)),
             _ => {
                 let _ = child.kill();
@@ -1500,7 +1509,13 @@ fn decode_go_keyring(raw: &str) -> Option<String> {
 fn usable_access_token(saved: &str, now: chrono::DateTime<chrono::Utc>) -> Option<String> {
     let token = serde_json::from_str::<SavedSignIn>(saved).ok()?.token;
     let expiry = chrono::DateTime::parse_from_rfc3339(token.expiry.as_deref()?.trim()).ok()?;
-    let fresh = expiry > now + chrono::Duration::seconds(TOKEN_EXPIRY_MARGIN_SECS);
+    // Test hook: a larger margin makes a fresh token count as expired, to
+    // exercise the renewal path without waiting for the hour to pass.
+    let margin = std::env::var("TOKSCALE_AGY_EXPIRY_MARGIN_SECS")
+        .ok()
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(TOKEN_EXPIRY_MARGIN_SECS);
+    let fresh = expiry > now + chrono::Duration::seconds(margin);
     (fresh && !token.access_token.trim().is_empty()).then_some(token.access_token)
 }
 
@@ -1637,7 +1652,7 @@ mod tests {
     /// round run under it can be held by a fixture for seconds without the
     /// test's pass margin becoming a question of scheduling. What it bounds is
     /// a hang; what it never bounds is how slow this machine is allowed to be.
-    const ROUND_STALL_GUARD: Duration = Duration::from_secs(30);
+    const ROUND_STALL_GUARD: Duration = Duration::from_secs(60);
 
     /// Two healthy servers whose answers land in a known order.
     ///
